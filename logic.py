@@ -104,6 +104,12 @@ class Logic(PluginModuleBase):
             return True
         return False
 
+    def _get_yt_dlp_bin(self):
+        for p in ["/host/usr/local/bin/yt-dlp", "/usr/local/bin/yt-dlp", "/usr/bin/yt-dlp"]:
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                return p
+        return "yt-dlp"
+
     def resolve_youtube_stream_url(self, target):
         now_ts = time.time()
         cached = self._yt_cache.get(target)
@@ -132,8 +138,9 @@ class Logic(PluginModuleBase):
                 cookies_spec = "/data/cookies.txt"
 
         proxy = (self.get_setting("proxy_url") or "").strip()
+        yt_dlp_bin = self._get_yt_dlp_bin()
         cmd = [
-            "yt-dlp",
+            yt_dlp_bin,
             "-g",
             "-f", "bestaudio/best",
             "--extractor-args", "youtube:player_client=mweb,web"
