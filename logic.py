@@ -5,6 +5,7 @@ import os
 import glob
 import re
 import subprocess
+import threading
 import time
 import traceback
 from xml.sax.saxutils import escape
@@ -80,6 +81,9 @@ def _decrypt_payload(enc_str):
 
 class Logic(PluginModuleBase):
     _yt_cache = {}
+    _yt_locks = {}
+    _yt_global_lock = threading.Lock()
+    _yt_prewarm_started = False
 
     @classmethod
     def plugin_load(cls):
@@ -110,76 +114,117 @@ class Logic(PluginModuleBase):
                 return p
         return "yt-dlp"
 
-    def resolve_youtube_stream_url(self, target):
+    def _get_yt_lock(self, target):
+        with self._yt_global_lock:
+            lock = self._yt_locks.get(target)
+            if lock is None:
+                lock = threading.Lock()
+                self._yt_locks[target] = lock
+            return lock
+
+    def _fetch_youtube_stream_url_sync(self, target):
+        """Run yt-dlp to resolve the live/audio stream URL and update cache."""
+        lock = self._get_yt_lock(target)
+        with lock:
+            now_ts = time.time()
+            # 1. Node.js 런타임 감지 (JS challenge solver용)
+            node_path = None
+            for p in ["/usr/bin/node", "/usr/local/bin/node", "/host/usr/bin/node", "/host/usr/local/bin/node"]:
+                if os.path.isfile(p) and os.access(p, os.X_OK):
+                    node_path = p
+                    break
+
+            # 2. 쿠키 및 브라우저 프로필 감지
+            cookies_spec = (self.get_setting("youtube_cookies") or "").strip()
+            if not cookies_spec:
+                ff_profiles = glob.glob("/volume1/docker/firefox/.config/mozilla/firefox/*.default-release")
+                if not ff_profiles:
+                    ff_profiles = glob.glob("/volume1/docker/firefox/.config/mozilla/firefox/*.default*")
+                if ff_profiles:
+                    cookies_spec = f"firefox:{ff_profiles[0]}"
+                elif os.path.isfile("/volume1/downloads/yt-dlp/cookies.txt"):
+                    cookies_spec = "/volume1/downloads/yt-dlp/cookies.txt"
+                elif os.path.isfile("/data/cookies.txt"):
+                    cookies_spec = "/data/cookies.txt"
+
+            proxy = (self.get_setting("proxy_url") or "").strip()
+            yt_dlp_bin = self._get_yt_dlp_bin()
+            cmd = [
+                yt_dlp_bin,
+                "-g",
+                "-f", "bestaudio/best",
+                "--extractor-args", "youtube:player_client=mweb,web"
+            ]
+            if node_path:
+                cmd.extend(["--remote-components", "ejs:github", "--js-runtimes", f"node:{node_path}"])
+            if cookies_spec:
+                if cookies_spec.startswith("firefox:") or cookies_spec.startswith("chrome:") or cookies_spec.startswith("edge:"):
+                    cmd.extend(["--cookies-from-browser", cookies_spec])
+                elif os.path.isdir(cookies_spec):
+                    cmd.extend(["--cookies-from-browser", f"firefox:{cookies_spec}"])
+                elif os.path.isfile(cookies_spec):
+                    cmd.extend(["--cookies", cookies_spec])
+
+            if proxy:
+                cmd.extend(["--proxy", proxy])
+
+            full_target = target.strip()
+            if not full_target.startswith("http://") and not full_target.startswith("https://"):
+                if full_target.startswith("@"):
+                    full_target = f"https://www.youtube.com/{full_target}"
+                else:
+                    full_target = f"https://www.youtube.com/watch?v={full_target}"
+
+            cmd.append(full_target)
+            try:
+                logger.info(f"[ff_kradio] yt-dlp 주소 추출 시도: {full_target} (cookies: {cookies_spec or 'NONE'}, proxy: {'ON' if proxy else 'OFF'})")
+                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20)
+                if res.returncode == 0:
+                    lines = [l.strip() for l in res.stdout.strip().splitlines() if l.strip().startswith("http")]
+                    if lines:
+                        stream_url = lines[0]
+                        self._yt_cache[target] = {"stream_url": stream_url, "ts": time.time()}
+                        logger.info(f"[ff_kradio] yt-dlp 주소 추출 성공: {target}")
+                        return stream_url
+                logger.error(f"[ff_kradio] yt-dlp 추출 에러 ({target}): {res.stderr}")
+            except Exception as e:
+                logger.error(f"[ff_kradio] yt-dlp 실행 예외 ({target}): {e}")
+            return None
+
+    def resolve_youtube_stream_url(self, target, force_refresh=False):
         now_ts = time.time()
-        cached = self._yt_cache.get(target)
-        if cached and (now_ts - cached.get("ts", 0) < 3600):
-            return cached.get("stream_url")
+        if not force_refresh:
+            cached = self._yt_cache.get(target)
+            if cached:
+                age = now_ts - cached.get("ts", 0)
+                if age < 2700:
+                    return cached.get("stream_url")
+                if age < 14400:
+                    # Stale-while-revalidate: return immediately and refresh in background
+                    threading.Thread(target=self._fetch_youtube_stream_url_sync, args=(target,), daemon=True).start()
+                    return cached.get("stream_url")
+        return self._fetch_youtube_stream_url_sync(target)
 
-        # 1. Node.js 런타임 감지 (JS challenge solver용)
-        node_path = None
-        for p in ["/usr/bin/node", "/usr/local/bin/node", "/host/usr/bin/node", "/host/usr/local/bin/node"]:
-            if os.path.isfile(p) and os.access(p, os.X_OK):
-                node_path = p
-                break
+    def _prewarm_youtube_channels(self):
+        """Background loop that keeps YouTube live stream URLs warm in cache."""
+        time.sleep(3)
+        while True:
+            try:
+                channels = self.get_custom_channels()
+                for ch in channels:
+                    source_type = ch.get("source_type", "")
+                    source_val = (ch.get("source_val") or "").strip()
+                    if source_val and self.is_youtube_source(source_type, source_val):
+                        self._fetch_youtube_stream_url_sync(source_val)
+            except Exception as e:
+                logger.warning(f"[ff_kradio] YouTube 캐시 프리워밍 오류: {e}")
+            time.sleep(2700)
 
-        # 2. 쿠키 및 브라우저 프로필 감지
-        cookies_spec = (self.get_setting("youtube_cookies") or "").strip()
-        if not cookies_spec:
-            # Firefox 프로필 자동 감지
-            ff_profiles = glob.glob("/volume1/docker/firefox/.config/mozilla/firefox/*.default-release")
-            if not ff_profiles:
-                ff_profiles = glob.glob("/volume1/docker/firefox/.config/mozilla/firefox/*.default*")
-            if ff_profiles:
-                cookies_spec = f"firefox:{ff_profiles[0]}"
-            elif os.path.isfile("/volume1/downloads/yt-dlp/cookies.txt"):
-                cookies_spec = "/volume1/downloads/yt-dlp/cookies.txt"
-            elif os.path.isfile("/data/cookies.txt"):
-                cookies_spec = "/data/cookies.txt"
-
-        proxy = (self.get_setting("proxy_url") or "").strip()
-        yt_dlp_bin = self._get_yt_dlp_bin()
-        cmd = [
-            yt_dlp_bin,
-            "-g",
-            "-f", "bestaudio/best",
-            "--extractor-args", "youtube:player_client=mweb,web"
-        ]
-        if node_path:
-            cmd.extend(["--remote-components", "ejs:github", "--js-runtimes", f"node:{node_path}"])
-        if cookies_spec:
-            if cookies_spec.startswith("firefox:") or cookies_spec.startswith("chrome:") or cookies_spec.startswith("edge:"):
-                cmd.extend(["--cookies-from-browser", cookies_spec])
-            elif os.path.isdir(cookies_spec):
-                cmd.extend(["--cookies-from-browser", f"firefox:{cookies_spec}"])
-            elif os.path.isfile(cookies_spec):
-                cmd.extend(["--cookies", cookies_spec])
-
-        if proxy:
-            cmd.extend(["--proxy", proxy])
-
-        full_target = target.strip()
-        if not full_target.startswith("http://") and not full_target.startswith("https://"):
-            if full_target.startswith("@"):
-                full_target = f"https://www.youtube.com/{full_target}"
-            else:
-                full_target = f"https://www.youtube.com/watch?v={full_target}"
-
-        cmd.append(full_target)
-        try:
-            logger.info(f"[ff_kradio] yt-dlp 주소 추출 시도: {full_target} (cookies: {cookies_spec or 'NONE'}, proxy: {'ON' if proxy else 'OFF'})")
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20)
-            if res.returncode == 0:
-                lines = [l.strip() for l in res.stdout.strip().splitlines() if l.strip().startswith("http")]
-                if lines:
-                    stream_url = lines[0]
-                    self._yt_cache[target] = {"stream_url": stream_url, "ts": now_ts}
-                    logger.info(f"[ff_kradio] yt-dlp 주소 추출 성공: {target}")
-                    return stream_url
-            logger.error(f"[ff_kradio] yt-dlp 추출 에러 ({target}): {res.stderr}")
-        except Exception as e:
-            logger.error(f"[ff_kradio] yt-dlp 실행 예외 ({target}): {e}")
-        return None
+    def _start_yt_prewarm_thread(self):
+        with self._yt_global_lock:
+            if not Logic._yt_prewarm_started:
+                Logic._yt_prewarm_started = True
+                threading.Thread(target=self._prewarm_youtube_channels, daemon=True).start()
 
     db_default = {
         "upstream_url": "",
@@ -258,6 +303,7 @@ class Logic(PluginModuleBase):
                 ModelSetting.set("custom_channels_json", json.dumps(channels, ensure_ascii=False))
 
             self.fetch_upstream(force=False)
+            self._start_yt_prewarm_thread()
             logger.info("[ff_kradio] 플러그인이 성공적으로 로드되었습니다.")
         except Exception as e:
             logger.error(f"[ff_kradio] plugin_load 예외: {e}")
@@ -980,7 +1026,10 @@ class Logic(PluginModuleBase):
             cmd = [
                 "ffmpeg",
                 "-loglevel", "error",
-                "-re",
+                "-fflags", "+nobuffer+discardcorrupt",
+                "-flags", "low_delay",
+                "-probesize", "32768",
+                "-analyzeduration", "500000",
             ]
             if is_yt and proxy_url:
                 cmd.extend(["-http_proxy", proxy_url])
@@ -1009,8 +1058,9 @@ class Logic(PluginModuleBase):
                     bufsize=32 * 1024
                 )
                 try:
+                    read_fn = proc.stdout.read1 if hasattr(proc.stdout, "read1") else proc.stdout.read
                     while True:
-                        chunk = proc.stdout.read(4096)
+                        chunk = read_fn(4096)
                         if not chunk:
                             break
                         yield chunk
